@@ -3,10 +3,16 @@ name: Build itinerary manifest
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - manifest.json
   workflow_dispatch:
 
 permissions:
   contents: write
+
+concurrency:
+  group: citylaila-manifest-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   manifest:
@@ -15,46 +21,64 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
+          ref: main
           fetch-depth: 0
-
-      - name: Build manifest.json
+      - name: Build and publish enriched manifest
         shell: bash
         run: |
-          python3 - <<'PY'
-          import json, subprocess
-          from pathlib import Path
-
-          rows = []
-          for p in Path(".").rglob("*.html"):
-              if ".git" in p.parts:
-                  continue
-              path = p.as_posix()
-              try:
-                  stamp = subprocess.check_output(
-                      ["git", "log", "-1", "--format=%cI", "--", path],
-                      text=True
-                  ).strip()
-              except Exception:
-                  stamp = ""
-              rows.append({
-                  "name": p.name,
-                  "path": path,
-                  "updated": stamp,
-                  "url": f"https://shamshad656.github.io/citylaila-itineraries/{path}",
-                  "github": f"https://github.com/shamshad656/citylaila-itineraries/blob/main/{path}"
-              })
-
-          rows.sort(key=lambda x: x["updated"], reverse=True)
-          Path("manifest.json").write_text(
-              json.dumps(rows, ensure_ascii=False, indent=2) + "\n",
-              encoding="utf-8"
-          )
-          PY
-
-      - name: Commit manifest
-        run: |
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add manifest.json
-          git diff --cached --quiet || git commit -m "chore: update itinerary manifest"
-          git push
+          # Rebuild against the current main branch if an upload happens during a run.
+          for attempt in 1 2 3 4; do
+            git fetch origin main
+            git reset --hard origin/main
+            python3 - <<'PY'
+          import html, json, re, subprocess
+          from pathlib import Path
+          from urllib.parse import quote
+
+          def git(*args):
+              return subprocess.check_output(['git', *args], text=True).strip()
+
+          def metadata(p):
+              source = p.read_text(encoding='utf-8', errors='replace')
+              match = re.search(r'<title\b[^>]*>(.*?)</title>', source, re.I | re.S)
+              raw = html.unescape(re.sub(r'<[^>]*>', '', match.group(1))).strip() if match else ''
+              lead = re.search(r'Lead\s*ID\s*[-:#]?\s*(\d+)', raw, re.I) or re.search(r'(\d{4})(?=R\d)', p.name, re.I)
+              title = re.sub(r'^CityLaila\s*\|\s*', '', raw, flags=re.I)
+              title = re.sub(r'\s*\|\s*Lead\s*ID.*$', '', title, flags=re.I).strip() or p.name
+              explicit = re.search(r'\b(\d+)\s+(?:(?:package|hotel|resort|accommodation|tour)\s+)?options?\b', raw, re.I)
+              labels = [int(n) for n in re.findall(r'\bOPTION\s*[-_ ]?\s*([1-9]\d?)\s*(?=[:—–-]|\b)', source, re.I) if int(n) <= 20]
+              count = int(explicit.group(1)) if explicit else max(labels) if labels else 1
+              basis = 'title' if explicit else 'numbered options' if labels else 'no numbered options; inferred single'
+              return dict(title=title, lead=lead.group(1) if lead else '', options=count, option_basis=basis)
+
+          rows = []
+          paths = git('ls-files', '-z').split('\0')
+          for path in paths:
+              if not path.lower().endswith('.html'):
+                  continue
+              p = Path(path)
+              if not p.is_file():
+                  continue
+              updated = git('log', '-1', '--format=%cI', '--', path)
+              added = git('log', '--diff-filter=A', '--format=%cI', '--reverse', '--', path).splitlines()
+              created = added[0] if added else ''
+              row = dict(name=p.name, path=path, updated=updated, created=created,
+                         sha=git('rev-parse', 'HEAD:' + path),
+                         url='https://shamshad656.github.io/citylaila-itineraries/' + quote(path, safe='/'),
+                         github='https://github.com/shamshad656/citylaila-itineraries/blob/main/' + quote(path, safe='/'))
+              row.update(metadata(p))
+              rows.append(row)
+          rows.sort(key=lambda r: r['updated'], reverse=True)
+          Path('manifest.json').write_text(json.dumps(rows, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+          PY
+            git add manifest.json
+            if git diff --cached --quiet; then exit 0; fi
+            git commit -m "chore: update itinerary manifest"
+            if git push origin HEAD:main; then exit 0; fi
+            sleep 3
+          done
+          echo 'Manifest could not be pushed after four attempts.' >&2
+          exit 1
